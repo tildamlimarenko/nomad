@@ -109,6 +109,17 @@ func (tr *TaskRunner) restartImpl(ctx context.Context, event *structs.TaskEvent,
 	// Run the pre-kill hooks prior to restarting the task
 	tr.preKill()
 
+	// Check restarts can take longer than the exit timeout just to drain.
+	// Keep the watcher's shutdown signal active throughout the restart.
+	var cancelExitWait context.CancelFunc
+	if failure && event.Type == structs.TaskRestartSignal {
+		if ctx.Err() != nil {
+			return nil
+		}
+		ctx, cancelExitWait = context.WithCancel(ctx)
+		defer cancelExitWait()
+	}
+
 	// Grab a handle to the wait channel that will timeout with context cancelation
 	// _before_ killing the task.
 	waitCh, err := handle.WaitCh(ctx)
@@ -140,6 +151,14 @@ func (tr *TaskRunner) restartImpl(ctx context.Context, event *structs.TaskEvent,
 				return nil
 			}
 		}
+	}
+
+	if cancelExitWait != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		timer := time.AfterFunc(10*time.Second, cancelExitWait)
+		defer timer.Stop()
 	}
 
 	// Kill the task using an exponential backoff in-case of failures.
