@@ -244,33 +244,40 @@ func (d *Driver) setupNewDockerLogger(container mclient.ContainerInspectResult, 
 }
 
 func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
+	_, err := d.RecoverTaskWithLiveness(handle)
+	return err
+}
+
+// RecoverTaskWithLiveness reports whether recovery inspected the original
+// container and found it running. A cached handle alone is not evidence.
+func (d *Driver) RecoverTaskWithLiveness(handle *drivers.TaskHandle) (bool, error) {
 	if _, ok := d.tasks.Get(handle.Config.ID); ok {
-		return nil
+		return false, nil
 	}
 
 	var handleState taskHandleState
 	if err := handle.GetDriverState(&handleState); err != nil {
-		return fmt.Errorf("failed to decode driver task state: %v", err)
+		return false, fmt.Errorf("failed to decode driver task state: %v", err)
 	}
 
 	dockerClient, err := d.getDockerClient()
 	if err != nil {
-		return fmt.Errorf("failed to get docker client: %w", err)
+		return false, fmt.Errorf("failed to get docker client: %w", err)
 	}
 
 	dockerInfo, err := dockerClient.Info(d.ctx, mclient.InfoOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to fetch docker daemon info: %v", err)
+		return false, fmt.Errorf("failed to fetch docker daemon info: %v", err)
 	}
 
 	infinityClient, err := d.getInfinityClient()
 	if err != nil {
-		return fmt.Errorf("failed to get docker long operations client: %w", err)
+		return false, fmt.Errorf("failed to get docker long operations client: %w", err)
 	}
 
 	container, err := dockerClient.ContainerInspect(d.ctx, handleState.ContainerID, mclient.ContainerInspectOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to inspect container for id %q: %v", handleState.ContainerID, err)
+		return false, fmt.Errorf("failed to inspect container for id %q: %v", handleState.ContainerID, err)
 	}
 
 	h := &taskHandle{
@@ -309,7 +316,7 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 				if _, err := dockerClient.ContainerStop(d.ctx, handleState.ContainerID, stopWithZeroTimeout()); err != nil {
 					d.logger.Warn("failed to stop container during cleanup", "container_id", handleState.ContainerID, "error", err)
 				}
-				return fmt.Errorf("failed to restore docker logger: %w", err)
+				return false, fmt.Errorf("failed to restore docker logger: %w", err)
 			}
 		}
 	} else if handleState.ReattachConfig != nil {
@@ -330,7 +337,13 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 
 	go h.run()
 
-	return nil
+	return recoveredContainerRunning(handleState.ContainerID, container.Container), nil
+}
+
+func recoveredContainerRunning(id string, c containerapi.InspectResponse) bool {
+	s := c.State
+	return id != "" && c.ID == id && s != nil && s.Status == "running" &&
+		s.Running && !s.Paused && !s.Restarting && !s.Dead && s.Pid > 0
 }
 
 func (d *Driver) retireLogger(rc *plugin.ReattachConfig) error {
