@@ -112,6 +112,10 @@ type TaskTemplateManagerConfig struct {
 	// VaultToken is the Vault token for the task.
 	VaultToken string
 
+	// VaultLogin replaces an expired, renderer-only login. It does not
+	// renew the task token or publish credentials to other hooks.
+	VaultLogin func(context.Context) (string, error)
+
 	// VaultConfig is the Vault configuration to use for this template. It may
 	// be nil if the task does not use Vault.
 	VaultConfig *structsc.VaultConfig
@@ -970,6 +974,9 @@ func newRunnerConfig(config *TaskTemplateManagerConfig,
 	if config.VaultConfig != nil && config.VaultConfig.IsEnabled() {
 		conf.Vault.Address = &config.VaultConfig.Addr
 		conf.Vault.Token = &config.VaultToken
+		if !config.OnceModeEnabled() {
+			conf.Vault.Reauthenticate = config.VaultLogin
+		}
 
 		// Set the Vault Namespace. Passed in Task config has
 		// highest precedence.

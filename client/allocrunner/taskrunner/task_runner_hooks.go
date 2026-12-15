@@ -70,8 +70,9 @@ func (tr *TaskRunner) initHooks() {
 		newConsulHook(hookLogger, tr),
 	}
 	// If Vault is enabled, add the hook
+	var watch *vaultHook
 	if task.Vault != nil && tr.vaultClientFunc != nil {
-		tr.runnerHooks = append(tr.runnerHooks, newVaultHook(&vaultHookConfig{
+		vault := newVaultHook(&vaultHookConfig{
 			vaultBlock:       task.Vault,
 			vaultConfigsFunc: tr.clientConfig.GetVaultConfigs,
 			clientFunc:       tr.vaultClientFunc,
@@ -83,7 +84,11 @@ func (tr *TaskRunner) initHooks() {
 			task:             tr.Task(),
 			taskCtx:          tr.killCtx,
 			widmgr:           tr.widmgr,
-		}))
+		})
+		tr.runnerHooks = append(tr.runnerHooks, vault)
+		if vault.freshWatchLogin() {
+			watch = vault
+		}
 	}
 
 	if len(task.Secrets) > 0 {
@@ -129,6 +134,7 @@ func (tr *TaskRunner) initHooks() {
 	// If there are templates is enabled, add the hook
 	if len(task.Templates) != 0 {
 		tr.runnerHooks = append(tr.runnerHooks, newTemplateHook(&templateHookConfig{
+			watch:               watch,
 			alloc:               tr.Alloc(),
 			logger:              hookLogger,
 			lifecycle:           tr,
@@ -247,6 +253,7 @@ func (tr *TaskRunner) prestart() error {
 	startupVault := startupOnlyVaultEnv(task, alloc)
 	attached := startupVault && tr.getDriverHandle() != nil
 
+	var watching *vaultHook
 	for _, hook := range tr.runnerHooks {
 		pre, ok := hook.(interfaces.TaskPrestartHook)
 		if !ok {
@@ -307,10 +314,32 @@ func (tr *TaskRunner) prestart() error {
 			hookExecutionStart = time.Now()
 		}
 
+		// Only the built-in Docker recovery path waits for watcher
+		// authentication on a live process. An exit must unblock prestart;
+		// Run collects the actual result through its own Docker waiter.
+		if vault, ok := hook.(*vaultHook); ok && vault.freshWatchLogin() {
+			if handle := tr.getDriverHandle(); handle != nil {
+				watching = vault
+				exited, err := handle.WaitCh(joinedCtx)
+				if err != nil {
+					tr.logger.Warn("could not watch recovered task during prestart", "error", err)
+					return errWaitRecoveredTask
+				}
+				go func() {
+					<-exited
+					joinedCancel()
+				}()
+			}
+		}
+
 		// Run the prestart hook
 		var resp interfaces.TaskPrestartResponse
 		err := pre.Prestart(joinedCtx, &req, &resp)
 		tr.hookStatsHandler.Emit(hookExecutionStart, name, "prestart", err)
+		if watching != nil && joinedCtx.Err() != nil {
+			watching.firstRun = true
+			return errWaitRecoveredTask
+		}
 		if err != nil {
 			tr.emitHookError(err, name)
 			return structs.WrapRecoverable(fmt.Sprintf("prestart hook %q failed: %v", name, err), err)
