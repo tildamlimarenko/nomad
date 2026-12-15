@@ -253,7 +253,8 @@ func (tr *TaskRunner) prestart() error {
 	startupVault := startupOnlyVaultEnv(task, alloc)
 	attached := startupVault && tr.getDriverHandle() != nil
 
-	var watching *vaultHook
+	var watchingExit bool
+	var watchLogin *vaultHook
 	for _, hook := range tr.runnerHooks {
 		pre, ok := hook.(interfaces.TaskPrestartHook)
 		if !ok {
@@ -314,12 +315,14 @@ func (tr *TaskRunner) prestart() error {
 			hookExecutionStart = time.Now()
 		}
 
-		// Only the built-in Docker recovery path waits for watcher
-		// authentication on a live process. An exit must unblock prestart;
-		// Run collects the actual result through its own Docker waiter.
-		if vault, ok := hook.(*vaultHook); ok && vault.freshWatchLogin() {
+		// Even a once-only template can block after the recovered container
+		// exits. Docker permits multiple waiters; Run collects the exit result.
+		vault, login := hook.(*vaultHook)
+		if !watchingExit && ((login && vault.freshWatchLogin()) ||
+			(name == templateHookName && task.Driver == "docker")) {
 			if handle := tr.getDriverHandle(); handle != nil {
-				watching = vault
+				watchingExit = true
+				watchLogin = vault
 				exited, err := handle.WaitCh(joinedCtx)
 				if err != nil {
 					tr.logger.Warn("could not watch recovered task during prestart", "error", err)
@@ -336,8 +339,10 @@ func (tr *TaskRunner) prestart() error {
 		var resp interfaces.TaskPrestartResponse
 		err := pre.Prestart(joinedCtx, &req, &resp)
 		tr.hookStatsHandler.Emit(hookExecutionStart, name, "prestart", err)
-		if watching != nil && joinedCtx.Err() != nil {
-			watching.firstRun = true
+		if watchingExit && joinedCtx.Err() != nil {
+			if watchLogin != nil {
+				watchLogin.firstRun = true
+			}
 			return errWaitRecoveredTask
 		}
 		if err != nil {

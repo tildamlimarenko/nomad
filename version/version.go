@@ -28,7 +28,7 @@ var (
 	VersionPrerelease = ""
 
 	// VersionMetadata is metadata further describing the build type.
-	VersionMetadata = "tilda.3"
+	VersionMetadata = "tilda.4"
 )
 
 // VersionInfo

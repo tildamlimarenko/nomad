@@ -8,6 +8,7 @@ import (
 	"errors"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/hashicorp/nomad/client/allocdir"
 	"github.com/hashicorp/nomad/client/allocrunner/hookstats"
@@ -24,6 +25,46 @@ import (
 	"github.com/shoenig/test/must"
 	"github.com/stretchr/testify/mock"
 )
+
+type blockedTemplate struct {
+	t    *testing.T
+	exit chan *drivers.ExitResult
+}
+
+func (*blockedTemplate) Name() string { return templateHookName }
+
+func (h *blockedTemplate) Prestart(ctx context.Context, _ *interfaces.TaskPrestartRequest, _ *interfaces.TaskPrestartResponse) error {
+	h.exit <- &drivers.ExitResult{ExitCode: 0}
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Minute):
+		h.t.Fatal("still rendering after Docker exited")
+	}
+	return nil
+}
+
+func TestTaskRunner_RecoveredDockerExitDuringTemplate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exit := make(chan *drivers.ExitResult, 1)
+		driver := &drivers.MockDriverPlugin{WaitTaskFn: func(context.Context, string) (<-chan *drivers.ExitResult, error) {
+			return exit, nil
+		}}
+		tr := &TaskRunner{
+			alloc: &structs.Allocation{}, killCtx: t.Context(), shutdownCtx: t.Context(),
+			task:             &structs.Task{Driver: "docker"},
+			handle:           &DriverHandle{driver: driver, taskID: "existing"},
+			runnerHooks:      []interfaces.TaskHook{&blockedTemplate{t: t, exit: exit}},
+			clientConfig:     &config.Config{},
+			envBuilder:       taskenv.NewEmptyBuilder(),
+			logger:           testlog.HCLogger(t),
+			localState:       trstate.NewLocalState(),
+			hookStatsHandler: hookstats.NewNoOpHandler(),
+		}
+		must.ErrorIs(t, tr.prestart(), errWaitRecoveredTask)
+		must.Eq(t, "existing", tr.getDriverHandle().ID())
+		must.Nil(t, tr.localState.Hooks[templateHookName])
+	})
+}
 
 func TestVaultHook_ExitDuringAuthentication(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
