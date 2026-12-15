@@ -4,9 +4,11 @@
 package taskrunner
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/hashicorp/nomad/helper/args"
 	"github.com/hashicorp/nomad/nomad/structs"
 	"github.com/hashicorp/nomad/plugins/drivers"
 )
@@ -57,8 +59,22 @@ func (tr *TaskRunner) waitTaskResult(h *DriverHandle, exited <-chan *drivers.Exi
 	}
 }
 
-// Limit the backport to process-only ENV. A service registration, token
-// consumer or watched template still needs the usual restore hooks.
+// Check the whole registration, including nested checks and map keys,
+// rather than duplicating taskenv.InterpolateService's list of fields.
+func staticNomadServices(services []*structs.Service) bool {
+	for _, service := range services {
+		if service == nil || service.Provider != structs.ServiceProviderNomad || service.Connect != nil {
+			return false
+		}
+		data, err := json.Marshal(service)
+		if err != nil || args.ContainsEnv(string(data)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Static registrations do not consume the one-shot task environment.
 func startupOnlyVaultEnv(t *structs.Task, a *structs.Allocation) bool {
 	if t == nil || a == nil || a.Job == nil || (t.Driver != "docker" && t.Driver != "raw_exec") {
 		return false
@@ -68,7 +84,8 @@ func startupOnlyVaultEnv(t *structs.Task, a *structs.Allocation) bool {
 		return false
 	}
 	g := a.Job.LookupTaskGroup(a.TaskGroup)
-	if g == nil || len(g.Services) != 0 || len(t.Services) != 0 || len(t.Secrets) != 0 || len(t.Artifacts) != 0 {
+	if g == nil || len(t.Secrets) != 0 || len(t.Artifacts) != 0 ||
+		!staticNomadServices(g.Services) || !staticNomadServices(t.Services) {
 		return false
 	}
 	hasEnv := false
