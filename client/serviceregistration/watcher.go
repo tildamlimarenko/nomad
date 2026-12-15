@@ -106,11 +106,8 @@ func asyncRestart(ctx context.Context, logger hclog.Logger, task WorkloadRestart
 	// Check watcher restarts are always failures
 	const failure = true
 
-	// Restarting is asynchronous so there's no reason to allow this
-	// goroutine to block indefinitely.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
+	// The task runner bounds the wait for exit. A deadline here can expire
+	// during service deregistration or shutdown_delay, before StopTask.
 	if err := task.Restart(ctx, event, failure); err != nil {
 		// Restart errors are not actionable and only relevant when
 		// debugging allocation lifecycle management.
