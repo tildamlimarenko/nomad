@@ -57,6 +57,9 @@ type TaskPrestartRequest struct {
 	// Vault token may optionally be set if a Vault token is available
 	VaultToken string
 
+	// FreshStartupVault requires a new login and ENV render for this process start.
+	FreshStartupVault bool
+
 	// NomadToken token may optionally be set if a Nomad token is available
 	NomadToken string
 

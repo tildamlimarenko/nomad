@@ -690,15 +690,9 @@ MAIN:
 			if resultCh, err := handle.WaitCh(context.Background()); err != nil {
 				tr.logger.Error("wait task failed", "error", err)
 			} else {
-				select {
-				case <-tr.killCtx.Done():
-					// We can go through the normal should restart check since
-					// the restart tracker knowns it is killed
-					result = tr.handleKill(resultCh)
-				case <-tr.shutdownCtx.Done():
-					// TaskRunner was told to exit immediately
+				var shutdown bool
+				if result, shutdown = tr.waitTaskResult(handle, resultCh); shutdown {
 					return
-				case result = <-resultCh:
 				}
 
 				// WaitCh returned a result
@@ -916,6 +910,11 @@ func (tr *TaskRunner) assignCgroup(taskConfig *drivers.TaskConfig) {
 // runDriver runs the driver and waits for it to exit
 // runDriver emits an appropriate task event on success/failure
 func (tr *TaskRunner) runDriver() error {
+	if h := tr.getDriverHandle(); h != nil && startupOnlyVaultEnv(tr.Task(), tr.Alloc()) {
+		// RecoverTask can also return a handle for an exited container. Let
+		// WaitCh collect that handle; never turn it into an unauthenticated start.
+		return nil
+	}
 	taskConfig := tr.buildTaskConfig()
 	tr.assignCgroup(taskConfig)
 
@@ -1232,6 +1231,7 @@ func (tr *TaskRunner) buildTaskConfig() *drivers.TaskConfig {
 		User:             task.User,
 		AllocDir:         tr.taskDir.AllocDir,
 		StdoutPath:       tr.logmonHookConfig.stdoutFifo,
+		LogConfig:        tr.logmonHookConfig.driverLogConfig(task),
 		StderrPath:       tr.logmonHookConfig.stderrFifo,
 		AllocID:          tr.allocID,
 		NetworkIsolation: tr.networkIsolationSpec,
@@ -1257,16 +1257,32 @@ func (tr *TaskRunner) Restore() error {
 		tr.state = ts
 	}
 
+	// Keep the FIFO pair for tasks that already own a logmon. Switching a
+	// live pair would leave two writers rotating the same files.
+	if hook := tr.localState.Hooks["logmon"]; tr.logmonHookConfig.inProcess && hook != nil && monitorMayBeRunning(hook.Data) {
+		tr.logmonHookConfig.inProcess = false
+	}
+
 	// If a TaskHandle was persisted, ensure it is valid or destroy it.
 	if taskHandle := tr.localState.TaskHandle; taskHandle != nil {
+		if taskHandle.Config != nil {
+			taskHandle.Config.LogConfig = tr.logmonHookConfig.driverLogConfig(tr.Task())
+		}
 		//TODO if RecoverTask returned the DriverNetwork we wouldn't
 		//     have to persist it at all!
+		previous := taskHandle.DriverState
 		restored := tr.restoreHandle(taskHandle, tr.localState.DriverNetwork)
 
 		// If the handle could not be restored, the alloc is
 		// non-terminal, and the task isn't a system job: wait until
 		// servers have been contacted before running. #1795
 		if restored {
+			// In-process drivers may have retired or replaced a logging plugin.
+			if !slices.Equal(previous, taskHandle.DriverState) {
+				if err := tr.persistLocalState(); err != nil {
+					tr.logger.Warn("failed to persist recovered driver state", "error", err)
+				}
+			}
 			return nil
 		}
 

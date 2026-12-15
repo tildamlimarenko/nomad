@@ -55,6 +55,9 @@ func (tr *TaskRunner) initHooks() {
 	task := tr.Task()
 
 	tr.logmonHookConfig = newLogMonHookConfig(task.Name, task.LogConfig, tr.taskDir.LogDir)
+	if driver, ok := tr.driver.(drivers.InProcessLogDriver); ok {
+		tr.logmonHookConfig.inProcess = driver.UseInProcessLogs(task)
+	}
 
 	// Create the task directory hook first. This is run first to ensure the
 	// directory path exists for other hooks.
@@ -240,6 +243,9 @@ func (tr *TaskRunner) prestart() error {
 	defer joinedCancel()
 
 	alloc := tr.Alloc()
+	task := tr.Task()
+	startupVault := startupOnlyVaultEnv(task, alloc)
+	attached := startupVault && tr.getDriverHandle() != nil
 
 	for _, hook := range tr.runnerHooks {
 		pre, ok := hook.(interfaces.TaskPrestartHook)
@@ -248,14 +254,20 @@ func (tr *TaskRunner) prestart() error {
 		}
 
 		name := pre.Name()
+		if attached && (name == "vault" || name == templateHookName) {
+			// The runner can only wait on this handle, even if the process
+			// exited during recovery. A new process gets a separate prestart.
+			continue
+		}
 
 		// Build the request
 		req := interfaces.TaskPrestartRequest{
-			Alloc:         alloc,
-			Task:          tr.Task(),
-			TaskDir:       tr.taskDir,
-			TaskEnv:       tr.envBuilder.Build(),
-			TaskResources: tr.taskResources,
+			FreshStartupVault: startupVault,
+			Alloc:             alloc,
+			Task:              task,
+			TaskDir:           tr.taskDir,
+			TaskEnv:           tr.envBuilder.Build(),
+			TaskResources:     tr.taskResources,
 		}
 
 		origHookState := tr.hookState(name)

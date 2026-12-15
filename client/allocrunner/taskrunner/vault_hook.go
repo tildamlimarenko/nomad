@@ -152,7 +152,7 @@ func (h *vaultHook) Prestart(ctx context.Context, req *interfaces.TaskPrestartRe
 	// PrestartDone value because we want to recover the token on restoration.
 	first := h.firstRun
 	h.firstRun = false
-	if !first {
+	if !first && !req.FreshStartupVault {
 		return nil
 	}
 
@@ -166,6 +166,17 @@ func (h *vaultHook) Prestart(ctx context.Context, req *interfaces.TaskPrestartRe
 	h.vaultConfig = h.vaultConfigsFunc(h.logger)[cluster]
 	if h.vaultConfig == nil {
 		return fmt.Errorf("No client configuration found for Vault cluster %s", cluster)
+	}
+
+	if req.FreshStartupVault {
+		// Only the initial renderer uses this token. In particular, do not
+		// recover it or fall back to writing it into a legacy secrets dir.
+		token, _, err := h.deriveVaultToken(ctx)
+		if err != nil {
+			return err
+		}
+		h.updater.updatedVaultToken(token)
+		return nil
 	}
 
 	h.privateDirPath = req.TaskDir.PrivateDir

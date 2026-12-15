@@ -4,8 +4,10 @@
 package allocrunner
 
 import (
+	"maps"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	log "github.com/hashicorp/go-hclog"
@@ -16,6 +18,7 @@ import (
 	"github.com/hashicorp/nomad/nomad/mock"
 	"github.com/hashicorp/nomad/nomad/structs"
 	"github.com/shoenig/test/must"
+	"go.uber.org/goleak"
 )
 
 func newTestMaxRunDurationHookCallback() (func(time.Time), chan time.Time) {
@@ -40,6 +43,18 @@ func newTestMaxRunDurationHook(
 	return h
 }
 
+func checkState(h *maxRunDurationHook) maxRunState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.state
+}
+
+func hasTimer(h *maxRunDurationHook) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.timer != nil
+}
+
 // TestMaxRunDurationHook_Prerun_ArmsTimerImmediately verifies that a timer is
 // armed when Prerun is called on an eligible allocation and fires after the
 // configured max_run_duration.
@@ -61,6 +76,8 @@ func TestMaxRunDurationHook_Prerun_ArmsTimerImmediately(t *testing.T) {
 	select {
 	case deadline := <-deadlines:
 		must.False(t, deadline.IsZero())
+		must.Eq(t, maxRunFired, checkState(hook))
+		must.False(t, hasTimer(hook))
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timed out waiting for max_run_duration deadline")
 	}
@@ -177,6 +194,67 @@ func TestMaxRunDurationHook_Update_RearmsOnDurationChange(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("timed out waiting for updated max_run_duration deadline")
 	}
+}
+
+func TestMaxRunDurationHook_UpdateWhileTimerFires(t *testing.T) {
+	ci.Parallel(t)
+
+	initial, extended := time.Second, 2*time.Second
+	for name, next := range map[string]*time.Duration{"extend": &extended, "remove": nil} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				alloc := mock.BatchAlloc()
+				alloc.CreateTime = time.Now().UnixNano()
+				alloc.Job.TaskGroups[0].MaxRunDuration = &initial
+				onTimeout, deadlines := newTestMaxRunDurationHookCallback()
+				hook := newTestMaxRunDurationHook(alloc, nil, onTimeout)
+				must.NoError(t, hook.Prerun(nil))
+
+				// Let the old timer fire while Update holds the lock.
+				hook.mu.Lock()
+				hook.alloc = alloc.Copy()
+				hook.alloc.Job.TaskGroups[0].MaxRunDuration = next
+				time.Sleep(initial)
+				hook.resetTimer()
+				hook.mu.Unlock()
+				synctest.Wait()
+				must.Zero(t, len(deadlines))
+
+				if next == nil {
+					must.False(t, hasTimer(hook))
+					return
+				}
+
+				time.Sleep(*next - initial)
+				synctest.Wait()
+				must.Eq(t, 1, len(deadlines))
+				must.Eq(t, time.Unix(0, alloc.CreateTime).Add(*next), <-deadlines)
+			})
+		})
+	}
+}
+
+type slowTraceLogger struct{ log.Logger }
+
+func (slowTraceLogger) Trace(string, ...any) { time.Sleep(time.Second) }
+
+func TestMaxRunDurationHook_SlowTraceDoesNotExtendDeadline(t *testing.T) {
+	ci.Parallel(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		alloc := mock.BatchAlloc()
+		duration := 2 * time.Second
+		start := time.Now()
+		alloc.CreateTime = start.UnixNano()
+		alloc.Job.TaskGroups[0].MaxRunDuration = &duration
+		onTimeout, deadlines := newTestMaxRunDurationHookCallback()
+		hook := newTestMaxRunDurationHook(alloc, nil, onTimeout)
+		hook.logger = slowTraceLogger{hook.logger}
+		must.NoError(t, hook.Prerun(nil))
+
+		<-deadlines
+		must.Eq(t, duration, time.Since(start))
+	})
 }
 
 func TestMaxRunDurationHook_DoesNotFireWhenAllocNotEligible(t *testing.T) {
@@ -297,6 +375,84 @@ func TestMaxRunDurationHook_Shutdown_CancelsTimer(t *testing.T) {
 	}
 }
 
+func TestMaxRunDurationHook_CancelDoesNotLeakGoroutines(t *testing.T) {
+	// Run serially so goroutines from parallel tests don't affect leak detection.
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	alloc := mock.BatchAlloc()
+	initial := time.Hour
+	alloc.Job.TaskGroups[0].MaxRunDuration = &initial
+	alloc.CreateTime = time.Now().UnixNano()
+
+	onTimeout, ticks := newTestMaxRunDurationHookCallback()
+	hook := newTestMaxRunDurationHook(alloc, nil, onTimeout)
+	defer hook.Shutdown()
+	must.Eq(t, maxRunUnarmed, checkState(hook))
+	must.NoError(t, hook.Prerun(nil))
+	must.Eq(t, maxRunArmed, checkState(hook))
+	if len(ticks) > 0 {
+		t.Fatalf("unexpected timeout called at %s", <-ticks)
+	}
+
+	updated := alloc.Copy()
+	latest := 2 * time.Hour
+	updated.Job.TaskGroups[0].MaxRunDuration = &latest
+	must.NoError(t, hook.Update(&interfaces.RunnerUpdateRequest{Alloc: updated}))
+	must.Eq(t, maxRunArmed, checkState(hook))
+	must.NoError(t, hook.Postrun())
+	must.Eq(t, maxRunClosed, checkState(hook))
+	if len(ticks) > 0 {
+		t.Fatalf("unexpected timeout called at %s", <-ticks)
+	}
+}
+
+func TestMaxRunDurationHook_UpdateDoesNotRestartAfterCleanup(t *testing.T) {
+	ci.Parallel(t)
+
+	for _, cleanup := range []string{"postrun", "shutdown"} {
+		for _, phase := range []string{"unarmed", "armed"} {
+			t.Run(cleanup+"/"+phase, func(t *testing.T) {
+				alloc := mock.BatchAlloc()
+				initial := time.Hour
+				if phase == "armed" {
+					alloc.Job.TaskGroups[0].MaxRunDuration = &initial
+				} else {
+					alloc.Job.TaskGroups[0].MaxRunDuration = nil
+				}
+				alloc.CreateTime = time.Now().UnixNano()
+
+				onTimeout, _ := newTestMaxRunDurationHookCallback()
+				hook := newTestMaxRunDurationHook(alloc, nil, onTimeout)
+				t.Cleanup(hook.Shutdown)
+				must.NoError(t, hook.Prerun(nil))
+				if phase == "armed" {
+					must.Eq(t, maxRunArmed, checkState(hook))
+					must.True(t, hasTimer(hook))
+				} else {
+					must.Eq(t, maxRunUnarmed, checkState(hook))
+					must.False(t, hasTimer(hook))
+				}
+
+				switch cleanup {
+				case "postrun":
+					must.NoError(t, hook.Postrun())
+				case "shutdown":
+					hook.Shutdown()
+				}
+				must.Eq(t, maxRunClosed, checkState(hook))
+				must.False(t, hasTimer(hook))
+
+				updated := alloc.Copy()
+				latest := 2 * time.Hour
+				updated.Job.TaskGroups[0].MaxRunDuration = &latest
+				must.NoError(t, hook.Update(&interfaces.RunnerUpdateRequest{Alloc: updated}))
+				must.Eq(t, maxRunClosed, checkState(hook))
+				must.False(t, hasTimer(hook))
+			})
+		}
+	}
+}
+
 // TestMaxRunDurationHook_Prerun_PreservesDeadlineAfterClientRestart verifies
 // that when a client restarts mid-countdown, the hook correctly reconstructs the
 // original deadline from the allocation's CreateTime rather than resetting the
@@ -374,11 +530,13 @@ func TestMaxRunDurationHook_Prerun_ArmsTimerWithoutTaskStates(t *testing.T) {
 }
 
 func TestMaxRunDurationHook_EmitMetrics(t *testing.T) {
-	ci.Parallel(t)
-
-	inMemorySink := metrics.NewInmemSink(10*time.Millisecond, 50*time.Millisecond)
-	_, err := metrics.NewGlobal(metrics.DefaultConfig("nomad_test"), inMemorySink)
+	// Run serially: the global sink must not share interval channels with synctest.
+	inMemorySink := metrics.NewInmemSink(time.Second, 5*time.Second)
+	config := metrics.DefaultConfig("nomad_test")
+	config.EnableRuntimeMetrics = false
+	_, err := metrics.NewGlobal(config, inMemorySink)
 	must.NoError(t, err)
+	t.Cleanup(metrics.Shutdown)
 
 	alloc := mock.BatchAlloc()
 	maxRunDuration := 2 * time.Minute
@@ -392,12 +550,16 @@ func TestMaxRunDurationHook_EmitMetrics(t *testing.T) {
 
 	onTimeout, _ := newTestMaxRunDurationHookCallback()
 	hook := newTestMaxRunDurationHook(alloc, baseLabels, onTimeout)
+	t.Cleanup(hook.Shutdown)
 
 	err = hook.Prerun((*taskenv.TaskEnv)(nil))
 	must.NoError(t, err)
 
-	data := inMemorySink.Data()
-	must.Len(t, 1, data)
+	// The two gauge writes can straddle an interval boundary.
+	gauges := make(map[string]metrics.GaugeValue)
+	for _, interval := range inMemorySink.Data() {
+		maps.Copy(gauges, interval.Gauges)
+	}
 
 	configuredSuffix := "client.allocs.max_run_duration.configured_seconds;node_id=node-123;task_group=" + alloc.TaskGroup
 	remainingSuffix := "client.allocs.max_run_duration.remaining_seconds;node_id=node-123;task_group=" + alloc.TaskGroup
@@ -405,7 +567,7 @@ func TestMaxRunDurationHook_EmitMetrics(t *testing.T) {
 	var configuredFound bool
 	var remainingFound bool
 
-	for key, gauge := range data[0].Gauges {
+	for key, gauge := range gauges {
 		if strings.HasSuffix(key, configuredSuffix) {
 			must.Eq(t, float32(maxRunDuration.Seconds()), gauge.Value)
 			configuredFound = true

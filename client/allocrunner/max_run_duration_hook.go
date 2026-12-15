@@ -21,11 +21,21 @@ var (
 	_ interfaces.ShutdownHook      = (*maxRunDurationHook)(nil)
 )
 
+type maxRunState int
+
+const (
+	maxRunUnarmed maxRunState = iota // Max run timer unset
+	maxRunArmed                      // Max run timer ticking
+	maxRunFired                      // Max run timer has fired [terminal]
+	maxRunClosed                     // Alloc is terminal [terminal]
+)
+
 type maxRunDurationHook struct {
 	mu sync.Mutex
 
 	alloc *structs.Allocation
 
+	state             maxRunState
 	timer             *time.Timer
 	deadline          time.Time
 	maxRunDuration    time.Duration
@@ -45,6 +55,7 @@ func newMaxRunDurationHook(
 ) interfaces.RunnerHook {
 	return &maxRunDurationHook{
 		alloc:      alloc,
+		state:      maxRunUnarmed,
 		onTimeout:  onTimeout,
 		logger:     logger.Named("max_run_duration"),
 		baseLabels: baseLabels,
@@ -73,10 +84,7 @@ func (h *maxRunDurationHook) Update(req *interfaces.RunnerUpdateRequest) error {
 }
 
 func (h *maxRunDurationHook) Postrun() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	h.stopTimer()
+	h.Shutdown()
 	return nil
 }
 
@@ -84,13 +92,22 @@ func (h *maxRunDurationHook) Shutdown() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.stopTimer()
+	h.stop()
+	h.state = maxRunClosed
+}
+
+func (h *maxRunDurationHook) stop() {
+	if h.state == maxRunArmed {
+		h.timer.Stop()
+		h.timer = nil
+		h.state = maxRunUnarmed
+	}
 }
 
 func (h *maxRunDurationHook) resetTimer() {
 	deadline, maxRunDuration, ok := h.currentDeadline()
 	if !ok {
-		h.stopTimer()
+		h.stop()
 		h.deadline = time.Time{}
 		h.maxRunDuration = 0
 		h.hasMaxRunDuration = false
@@ -104,11 +121,16 @@ func (h *maxRunDurationHook) resetTimer() {
 		return
 	}
 
+	// Stop existing timer and don't re-arm if it has already fired.
+	h.stop()
+
+	if h.state != maxRunUnarmed {
+		return
+	}
+
 	prevMaxRunDuration := h.maxRunDuration
 	prevDeadline := h.deadline
 	hadMaxRunDuration := h.hasMaxRunDuration
-
-	h.stopTimer()
 
 	h.maxRunDuration = maxRunDuration
 	h.hasMaxRunDuration = true
@@ -135,12 +157,10 @@ func (h *maxRunDurationHook) resetTimer() {
 			"remaining", remaining,
 			"deadline", deadline,
 		)
+		h.state = maxRunFired
 		go h.onTimeout(deadline)
 		return
 	}
-
-	timer := time.NewTimer(remaining)
-	h.timer = timer
 
 	h.logger.Trace("armed max_run_duration timer",
 		"task_group", h.alloc.TaskGroup,
@@ -149,34 +169,22 @@ func (h *maxRunDurationHook) resetTimer() {
 		"deadline", deadline,
 	)
 
-	go func(t *time.Timer, deadline time.Time) {
-		<-t.C
-
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(deadline), func() {
 		h.mu.Lock()
-		if h.timer != t {
+		// Stop can't cancel a callback already waiting for the lock.
+		if h.timer != timer {
 			h.mu.Unlock()
 			return
 		}
+		h.state = maxRunFired
 		h.timer = nil
 		h.mu.Unlock()
 
 		h.onTimeout(deadline)
-	}(timer, deadline)
-}
-
-func (h *maxRunDurationHook) stopTimer() {
-	if h.timer == nil {
-		return
-	}
-
-	if !h.timer.Stop() {
-		select {
-		case <-h.timer.C:
-		default:
-		}
-	}
-
-	h.timer = nil
+	})
+	h.timer = timer
+	h.state = maxRunArmed
 }
 
 func (h *maxRunDurationHook) emitMetrics(maxRunDuration time.Duration, deadline time.Time) {

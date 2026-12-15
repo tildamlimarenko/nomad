@@ -31,9 +31,11 @@ import (
 	"github.com/hashicorp/nomad/client/lib/cgroupslib"
 	"github.com/hashicorp/nomad/client/lib/cpustats"
 	"github.com/hashicorp/nomad/client/lib/idset"
+	"github.com/hashicorp/nomad/client/lib/logplugin"
 	"github.com/hashicorp/nomad/client/lib/numalib/hw"
 	"github.com/hashicorp/nomad/client/taskenv"
 	"github.com/hashicorp/nomad/drivers/docker/docklog"
+	docklogproto "github.com/hashicorp/nomad/drivers/docker/docklog/proto"
 	"github.com/hashicorp/nomad/drivers/shared/capabilities"
 	"github.com/hashicorp/nomad/drivers/shared/eventer"
 	"github.com/hashicorp/nomad/drivers/shared/hostnames"
@@ -287,25 +289,38 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 		disableCpusetManagement: d.config.disableCpusetManagement,
 	}
 
-	if loggingIsEnabled(d.config, handle.Config) {
+	if d.inProcessLogs(handle.Config) {
+		// Do not replay potentially large Docker histories on first enable.
+		h.startLogStream(d.ctx, time.Now())
+	} else if loggingIsEnabled(d.config, handle.Config) {
 		h.dlogger, h.dloggerPluginClient, err = d.reattachToDockerLogger(handleState.ReattachConfig)
 		if err != nil {
 			d.logger.Warn("failed to reattach to docker logger process", "error", err)
 
 			h.dlogger, h.dloggerPluginClient, err = d.setupNewDockerLogger(container, handle.Config, time.Now())
-			if err != nil {
+			if err == nil {
+				err = handle.SetDriverState(h.buildState())
+			}
+			if err != nil && d.config.InProcessLogCollection {
+				// A legacy FIFO pair may still exist during migration. A failure
+				// to restore logging must not destroy the recovered workload.
+				h.logger.Warn("failed to restore legacy docker logger", "error", err)
+			} else if err != nil {
 				if _, err := dockerClient.ContainerStop(d.ctx, handleState.ContainerID, stopWithZeroTimeout()); err != nil {
 					d.logger.Warn("failed to stop container during cleanup", "container_id", handleState.ContainerID, "error", err)
 				}
-				return fmt.Errorf("failed to setup replacement docker logger: %v", err)
+				return fmt.Errorf("failed to restore docker logger: %w", err)
 			}
-
-			if err := handle.SetDriverState(h.buildState()); err != nil {
-				if _, err := dockerClient.ContainerStop(d.ctx, handleState.ContainerID, stopWithZeroTimeout()); err != nil {
-					d.logger.Warn("failed to stop container during cleanup", "container_id", handleState.ContainerID, "error", err)
-				}
-				return fmt.Errorf("failed to store driver state: %v", err)
-			}
+		}
+	} else if handleState.ReattachConfig != nil {
+		// Collection was disabled while the container was running. Only
+		// reattach to stop the old logger; never replace it or stop the task.
+		rc, err := pstructs.ReattachConfigToGoPlugin(handleState.ReattachConfig)
+		if err != nil {
+			h.logger.Warn("invalid docker logger reattach config", "error", err)
+		} else if err := d.stopRecoveredLogger(handle, handleState, rc); err != nil {
+			h.logger.Debug("deferring docker logger cleanup", "error", err)
+			go d.retryLoggerCleanup(rc, h.doneCh)
 		}
 	}
 
@@ -315,6 +330,49 @@ func (d *Driver) RecoverTask(handle *drivers.TaskHandle) error {
 
 	go h.run()
 
+	return nil
+}
+
+func (d *Driver) retireLogger(rc *plugin.ReattachConfig) error {
+	ctx, cancel := context.WithTimeout(d.ctx, 2*time.Second)
+	defer cancel()
+	return logplugin.Retire(ctx, rc, docklogproto.DockerLogger_Stop_FullMethodName)
+}
+
+// Retry only with the original endpoint. The task handle belongs to the
+// caller after RecoverTask returns; a stale record is safe to replay.
+func (d *Driver) retryLoggerCleanup(rc *plugin.ReattachConfig, done <-chan bool) {
+	for delay := time.Second; ; delay *= 2 {
+		var retry <-chan time.Time
+		if delay <= 4*time.Second {
+			retry = time.After(delay)
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-done:
+			if err := d.retireLogger(rc); err != nil {
+				d.logger.Warn("docker logger cleanup failed at task exit", "error", err)
+			}
+			return
+		case <-retry:
+			if d.retireLogger(rc) == nil {
+				return
+			}
+		}
+	}
+}
+
+func (d *Driver) stopRecoveredLogger(handle *drivers.TaskHandle, state taskHandleState, rc *plugin.ReattachConfig) error {
+	if err := d.retireLogger(rc); err != nil {
+		return err
+	}
+	state.ReattachConfig = nil
+	var updated drivers.TaskHandle
+	if err := updated.SetDriverState(&state); err != nil {
+		return err
+	}
+	handle.DriverState = updated.DriverState
 	return nil
 }
 
@@ -438,7 +496,7 @@ CREATE:
 			container.Container.ID, "container_state", container.Container.State.Status)
 	}
 
-	collectingLogs := loggingIsEnabled(d.config, cfg)
+	collectingLogs := loggingIsEnabled(d.config, cfg) && !d.inProcessLogs(cfg)
 
 	var dlogger docklog.DockerLogger
 	var pluginClient *plugin.Client
@@ -489,6 +547,10 @@ CREATE:
 		return nil, nil, err
 	}
 
+	if d.inProcessLogs(cfg) {
+		// Include output written between container creation and StartTask.
+		h.startLogStream(d.ctx, time.Time{})
+	}
 	d.tasks.Set(cfg.ID, h)
 	go h.run()
 
@@ -877,13 +939,7 @@ func (d *Driver) findPauseContainer(allocID string) (string, error) {
 // restarts we need to rebuild the set of pause containers we are
 // tracking. Basically just scan all containers and pull the ID from anything
 // that has the Nomad Label and has Name with prefix "/nomad_init_".
-func (d *Driver) recoverPauseContainers(ctx context.Context) {
-	dockerClient, err := d.getDockerClient()
-	if err != nil {
-		d.logger.Error("failed to recover pause containers", "error", err)
-		return
-	}
-
+func (d *Driver) recoverPauseContainers(ctx context.Context, dockerClient *mclient.Client) {
 	containers, listErr := dockerClient.ContainerList(ctx, mclient.ContainerListOptions{
 		All:     false, // running only
 		Filters: mclient.Filters{}.Add("label", dockerLabelAllocID),

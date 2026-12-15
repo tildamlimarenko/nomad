@@ -112,7 +112,7 @@ func (h *templateHook) Prestart(ctx context.Context, req *interfaces.TaskPrestar
 
 	// If we have already run prerun before exit early.
 	if h.templateManager != nil {
-		if !h.config.renderOnTaskRestart {
+		if !h.config.renderOnTaskRestart && !req.FreshStartupVault {
 			return nil
 		}
 		h.logger.Info("re-rendering templates on task restart")
