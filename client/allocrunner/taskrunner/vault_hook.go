@@ -112,6 +112,9 @@ type vaultHook struct {
 	// firstRun stores whether it is the first run for the hook
 	firstRun bool
 
+	// Only read by template prestart, never by allocation update hooks.
+	watchToken string
+
 	// widmgr is used to access signed tokens for workload identities.
 	widmgr widmgr.IdentityManager
 
@@ -150,10 +153,13 @@ func (*vaultHook) Name() string {
 func (h *vaultHook) Prestart(ctx context.Context, req *interfaces.TaskPrestartRequest, resp *interfaces.TaskPrestartResponse) error {
 	// If we have already run prestart before exit early. We do not use the
 	// PrestartDone value because we want to recover the token on restoration.
-	first := h.firstRun
-	h.firstRun = false
-	if !first {
+	watched := h.freshWatchLogin()
+	renderAgain := watched && h.task.RestartPolicy != nil && h.task.RestartPolicy.RenderTemplates
+	if !h.firstRun && !renderAgain {
 		return nil
+	}
+	if !watched {
+		h.firstRun = false
 	}
 
 	cluster := h.task.GetVaultClusterName()
@@ -166,6 +172,17 @@ func (h *vaultHook) Prestart(ctx context.Context, req *interfaces.TaskPrestartRe
 	h.vaultConfig = h.vaultConfigsFunc(h.logger)[cluster]
 	if h.vaultConfig == nil {
 		return fmt.Errorf("No client configuration found for Vault cluster %s", cluster)
+	}
+
+	if watched {
+		// Never fall back to writing a renderer login to a legacy secrets dir.
+		token, _, err := h.deriveVaultToken(ctx)
+		if err != nil {
+			return err
+		}
+		h.firstRun = false
+		h.watchToken = token
+		return nil
 	}
 
 	h.privateDirPath = req.TaskDir.PrivateDir
@@ -325,8 +342,9 @@ func (h *vaultHook) deriveVaultToken(ctx context.Context) (string, int, error) {
 			return token, lease, nil
 		}
 
-		// Check if we can't recover from the error
-		if !structs.IsRecoverable(err) {
+		// A refused login is fatal for a new task. On reattachment the
+		// process is already serving; retry until it exits or we shut down.
+		if !structs.IsRecoverable(err) && !(h.freshWatchLogin() && h.lifecycle.IsRunning()) {
 			h.logger.Error("failed to derive Vault token", "error", err, "recoverable", false)
 			h.lifecycle.Kill(ctx,
 				structs.NewTaskEvent(structs.TaskKilling).

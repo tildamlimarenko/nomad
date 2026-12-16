@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -35,6 +34,65 @@ var _ interfaces.TaskPrestartHook = (*vaultHook)(nil)
 var _ interfaces.TaskStopHook = (*vaultHook)(nil)
 var _ interfaces.ShutdownHook = (*vaultHook)(nil)
 
+func TestVaultHook_ExpiringTemplateLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(*structs.Task)
+		fresh bool
+	}{
+		{name: "watched file", fresh: true},
+		{name: "mixed", fresh: true, edit: func(task *structs.Task) {
+			task.Templates = append(task.Templates, &structs.Template{Once: true, Envvars: true, ChangeMode: structs.TemplateChangeModeNoop})
+		}},
+		{name: "one shot only", edit: func(task *structs.Task) { task.Templates[0].Once = true }},
+		{name: "exposed in env", edit: func(task *structs.Task) { task.Vault.Env = true }},
+		{name: "exposed on disk", edit: func(task *structs.Task) { task.Vault.DisableFile = false }},
+		{name: "token rotation", edit: func(task *structs.Task) { task.Vault.ChangeMode = structs.VaultChangeModeRestart }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := widmgr.NewMockIdentityManager()
+			w.SetIdentity(structs.WIHandle{IdentityName: "vault_default", WorkloadIdentifier: "t"}, &structs.SignedWorkloadIdentity{})
+			client := vaultclient.NewMockVaultClient()
+			updater := &vaultTokenUpdaterMock{}
+			v := &structs.Vault{Cluster: structs.VaultDefaultCluster, AllowTokenExpiration: true,
+				DisableFile: true, ChangeMode: structs.VaultChangeModeNoop}
+			h := setupTestVaultHook(t, &vaultHookConfig{vaultBlock: v, widmgr: w, updater: updater}, client)
+			h.task.Driver = "docker"
+			h.task.Templates = []*structs.Template{{ChangeMode: "signal", ChangeSignal: "SIGHUP", EmbeddedTmpl: `{{secret "kv/data/test"}}`}}
+			if tc.edit != nil {
+				tc.edit(h.task)
+			}
+			dir := &allocdir.TaskDir{PrivateDir: t.TempDir(), SecretsDir: t.TempDir()}
+			old := filepath.Join(dir.PrivateDir, vaultTokenFile)
+			must.NoError(t, os.WriteFile(old, []byte("prior-login"), 0600))
+			want := "prior-login"
+			if tc.fresh {
+				want = "new-login"
+				client.On("DeriveTokenWithJWT", t.Context(), vaultclient.JWTLoginRequest{}).Return(want, true, 30, nil).Once()
+			}
+			req := &interfaces.TaskPrestartRequest{Task: h.task, TaskDir: dir}
+			must.NoError(t, h.Prestart(t.Context(), req, nil))
+			if tc.fresh {
+				must.Eq(t, want, h.watchToken)
+				h.task.RestartPolicy = &structs.RestartPolicy{RenderTemplates: false}
+				must.NoError(t, h.Prestart(t.Context(), req, nil))
+				client.AssertNumberOfCalls(t, "DeriveTokenWithJWT", 1)
+				h.task.RestartPolicy.RenderTemplates = true
+				client.On("DeriveTokenWithJWT", t.Context(), vaultclient.JWTLoginRequest{}).Return("next-login", true, 30, nil).Once()
+				must.NoError(t, h.Prestart(t.Context(), req, nil))
+				must.Eq(t, "next-login", h.watchToken)
+				must.Eq(t, 0, updater.broadcasts)
+			} else {
+				must.Eq(t, want, updater.currentToken)
+			}
+			must.FileContains(t, old, "prior-login")
+			_, err := os.Stat(filepath.Join(dir.SecretsDir, vaultTokenFile))
+			must.True(t, os.IsNotExist(err))
+			client.AssertExpectations(t)
+		})
+	}
+}
+
 func TestVaultHook_Prestart(t *testing.T) {
 
 	t.Run("derives a token and renews it", func(t *testing.T) {
@@ -49,7 +107,9 @@ func TestVaultHook_Prestart(t *testing.T) {
 		client.On("DeriveTokenWithJWT", t.Context(), vaultclient.JWTLoginRequest{}).Return(
 			"testToken", true, 0, nil,
 		)
-		client.On("Renew", mock.Anything, "testToken", 0).Return(time.Minute, nil)
+		renewed := make(chan struct{})
+		client.On("Renew", mock.Anything, "testToken", 0).Return(time.Minute, nil).
+			Run(func(mock.Arguments) { close(renewed) }).Once()
 
 		hook := setupTestVaultHook(t, &vaultHookConfig{widmgr: widMgr}, client)
 
@@ -66,14 +126,11 @@ func TestVaultHook_Prestart(t *testing.T) {
 		err := hook.Prestart(t.Context(), req, &resp)
 		must.NoError(t, err)
 
-		must.Wait(t, wait.InitialSuccess(wait.ErrorFunc(func() error {
-			if slices.ContainsFunc(client.Calls, func(m mock.Call) bool {
-				return m.Method == "Renew"
-			}) {
-				return nil
-			}
-			return errors.New("Has not called both derive and renew yet")
-		})))
+		select {
+		case <-renewed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("expected renewal after login")
+		}
 	})
 
 	t.Run("does not renew non-renewable token", func(t *testing.T) {
@@ -306,7 +363,9 @@ func TestVaultHook_Prestart(t *testing.T) {
 			structs.NewRecoverableError(errors.New("try again!"), true),
 		).Times(1)
 
-		client.On("Renew", mock.Anything, "testToken", 0).Return(time.Minute, nil).Times(1)
+		renewed := make(chan struct{})
+		client.On("Renew", mock.Anything, "testToken", 0).Return(time.Minute, nil).
+			Run(func(mock.Arguments) { close(renewed) }).Once()
 
 		hook := setupTestVaultHook(t, &vaultHookConfig{widmgr: widMgr}, client)
 
@@ -323,12 +382,12 @@ func TestVaultHook_Prestart(t *testing.T) {
 		err := hook.Prestart(t.Context(), req, &resp)
 		must.NoError(t, err)
 
-		must.Wait(t, wait.InitialSuccess(wait.Timeout(6*time.Second), wait.ErrorFunc(func() error {
-			if len(client.Calls) == 3 {
-				return nil
-			}
-			return errors.New("has not called renew twice")
-		})))
+		select {
+		case <-renewed:
+			client.AssertNumberOfCalls(t, "Renew", 2)
+		case <-time.After(6 * time.Second):
+			t.Fatal("expected renewal retry")
+		}
 	})
 
 	t.Run("trigger lifecycle if Renew returns unrecoverable error", func(t *testing.T) {
@@ -528,9 +587,11 @@ func TestVaultHook_handleRenewalFailure(t *testing.T) {
 // vaultTokenUpdaterMock is a mock of the vaultTokenUpdateHandler interface.
 type vaultTokenUpdaterMock struct {
 	currentToken string
+	broadcasts   int
 }
 
 func (v *vaultTokenUpdaterMock) updatedVaultToken(token string) {
+	v.broadcasts++
 	v.currentToken = token
 }
 

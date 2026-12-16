@@ -67,8 +67,9 @@ func (tr *TaskRunner) initHooks() {
 		newConsulHook(hookLogger, tr),
 	}
 	// If Vault is enabled, add the hook
+	var watch *vaultHook
 	if task.Vault != nil && tr.vaultClientFunc != nil {
-		tr.runnerHooks = append(tr.runnerHooks, newVaultHook(&vaultHookConfig{
+		vault := newVaultHook(&vaultHookConfig{
 			vaultBlock:       task.Vault,
 			vaultConfigsFunc: tr.clientConfig.GetVaultConfigs,
 			clientFunc:       tr.vaultClientFunc,
@@ -80,7 +81,11 @@ func (tr *TaskRunner) initHooks() {
 			task:             tr.Task(),
 			taskCtx:          tr.killCtx,
 			widmgr:           tr.widmgr,
-		}))
+		})
+		tr.runnerHooks = append(tr.runnerHooks, vault)
+		if vault.freshWatchLogin() {
+			watch = vault
+		}
 	}
 
 	if len(task.Secrets) > 0 {
@@ -126,6 +131,7 @@ func (tr *TaskRunner) initHooks() {
 	// If there are templates is enabled, add the hook
 	if len(task.Templates) != 0 {
 		tr.runnerHooks = append(tr.runnerHooks, newTemplateHook(&templateHookConfig{
+			watch:               watch,
 			alloc:               tr.Alloc(),
 			logger:              hookLogger,
 			lifecycle:           tr,
@@ -255,6 +261,7 @@ func (tr *TaskRunner) prestart() error {
 	alloc := tr.Alloc()
 
 	var watchingExit bool
+	var watchLogin *vaultHook
 	for _, hook := range tr.runnerHooks {
 		pre, ok := hook.(interfaces.TaskPrestartHook)
 		if !ok {
@@ -311,13 +318,16 @@ func (tr *TaskRunner) prestart() error {
 
 		// Rendering can block after the recovered container exits. Docker
 		// supports multiple waiters, so Run can still collect the exit result.
-		if name == templateHookName && req.Task.Driver == "docker" {
+		vault, login := hook.(*vaultHook)
+		if !watchingExit && ((login && vault.freshWatchLogin()) ||
+			(name == templateHookName && req.Task.Driver == "docker")) {
 			if handle := tr.getDriverHandle(); handle != nil {
 				exited, err := handle.WaitCh(joinedCtx)
 				if err != nil {
 					tr.logger.Warn("could not watch recovered task during prestart", "error", err)
 				} else {
 					watchingExit = true
+					watchLogin = vault
 					go func() {
 						result := <-exited
 						if joinedCtx.Err() == nil && handle.dockerExited(result) {
@@ -333,6 +343,9 @@ func (tr *TaskRunner) prestart() error {
 		err := pre.Prestart(joinedCtx, &req, &resp)
 		tr.hookStatsHandler.Emit(hookExecutionStart, name, "prestart", err)
 		if watchingExit && joinedCtx.Err() != nil {
+			if watchLogin != nil {
+				watchLogin.firstRun = true
+			}
 			return errWaitRecoveredTask
 		}
 		if err != nil {

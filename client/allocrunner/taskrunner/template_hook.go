@@ -23,6 +23,8 @@ const (
 )
 
 type templateHookConfig struct {
+	watch *vaultHook
+
 	// the allocation
 	alloc *structs.Allocation
 
@@ -72,6 +74,7 @@ type templateHook struct {
 
 	// vaultToken is the current Vault token
 	vaultToken string
+	watchLogin func(context.Context) (string, error)
 
 	// vaultNamespace is the current Vault namespace
 	vaultNamespace string
@@ -124,6 +127,10 @@ func (h *templateHook) Prestart(ctx context.Context, req *interfaces.TaskPrestar
 	h.task = req.Task
 	h.taskDir = req.TaskDir.Dir
 	h.vaultToken = req.VaultToken
+	if h.config.watch != nil {
+		h.vaultToken = h.config.watch.watchToken
+		h.watchLogin = h.config.watch.rendererLogin()
+	}
 	h.nomadToken = req.NomadToken
 	h.taskID = req.Alloc.ID + "-" + req.Task.Name
 
@@ -221,6 +228,7 @@ func (h *templateHook) newManager(tmpls []*structs.Template) (manager *template.
 		ConsulToken:          h.consulToken,
 		ConsulConfig:         consulConfig,
 		VaultToken:           h.vaultToken,
+		VaultLogin:           h.watchLogin,
 		VaultConfig:          vaultConfig,
 		VaultNamespace:       h.vaultNamespace,
 		TaskDir:              h.taskDir,
@@ -256,9 +264,16 @@ func (h *templateHook) Stop(_ context.Context, req *interfaces.TaskStopRequest, 
 	// Shutdown any created template
 	if h.templateManager != nil {
 		h.templateManager.Stop()
+		h.templateManager = nil
 	}
 
 	return nil
+}
+
+func (h *templateHook) Shutdown() {
+	if h.config.watch != nil {
+		_ = h.Stop(context.Background(), nil, nil)
+	}
 }
 
 // Update is used to handle updates to vault and/or nomad tokens.
@@ -271,13 +286,15 @@ func (h *templateHook) Update(ctx context.Context, req *interfaces.TaskUpdateReq
 		return nil
 	}
 
-	// neither vault or nomad token has been updated, nothing to do
-	if req.VaultToken == h.vaultToken && req.NomadToken == h.nomadToken {
+	// A private renderer login is never carried by an allocation update.
+	vaultChanged := h.config.watch == nil && req.VaultToken != h.vaultToken
+	if !vaultChanged && req.NomadToken == h.nomadToken {
 		return nil
-	} else {
-		h.vaultToken = req.VaultToken
-		h.nomadToken = req.NomadToken
 	}
+	if vaultChanged {
+		h.vaultToken = req.VaultToken
+	}
+	h.nomadToken = req.NomadToken
 
 	tmpls := h.templateManager.Templates()
 
@@ -301,6 +318,10 @@ func (h *templateHook) Update(ctx context.Context, req *interfaces.TaskUpdateReq
 // renderTemplates creates the template managers and waits until each template has rendered, setting the watch
 // templateManger on the hook when complete so it can be referenced during token updates.
 func (h *templateHook) renderTemplates(ctx context.Context, once []*structs.Template, watch []*structs.Template) error {
+	var stopped <-chan struct{}
+	if h.config.watch != nil {
+		stopped = h.config.watch.taskCtx.Done()
+	}
 	onceMgr, unblockOne, err := h.newManager(once)
 	if err != nil {
 		return err
@@ -308,6 +329,7 @@ func (h *templateHook) renderTemplates(ctx context.Context, once []*structs.Temp
 
 	watchMgr, unblockWatch, err := h.newManager(watch)
 	if err != nil {
+		onceMgr.Stop()
 		return err
 	}
 
@@ -316,14 +338,15 @@ func (h *templateHook) renderTemplates(ctx context.Context, once []*structs.Temp
 
 	for _, ready := range []chan struct{}{unblockOne, unblockWatch} {
 		select {
+		case <-stopped:
 		case <-ctx.Done():
-			// A replacement still needs its first render, even when
-			// render_templates is false.
-			onceMgr.Stop()
-			watchMgr.Stop()
-			return nil
 		case <-ready:
+			continue
 		}
+		// A stopped manager must not make replacement prestart skip rendering.
+		onceMgr.Stop()
+		watchMgr.Stop()
+		return nil
 	}
 
 	// The template hook only needs to manage "watched" templates.
